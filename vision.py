@@ -81,6 +81,72 @@ def rgb_to_hsv_fast(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray
     return h, s.astype(np.uint8), v
 
 
+def detect_power_bar(img_rgb: np.ndarray) -> Optional[float]:
+    """
+    Reads the shot-power gauge that sits just left of the table.
+
+    The gauge is a vertical slot and the cue stick slides down inside it as the
+    player pulls back. The stick's white tip sits exactly on the fill line, so
+    the tip's height is the power. Reading the tip is far steadier than
+    thresholding the gradient, which dims and brightens with the game state.
+
+    Returns 0.0..1.0, or None when the gauge is not on screen (spin panel open,
+    opponent's turn, menu screens).
+    """
+    h, w = img_rgb.shape[:2]
+    if w < 300 or h < 200:
+        return None
+
+    # The gauge lives in a narrow band down the far left of the window.
+    x1, x2 = int(w * 0.020), int(w * 0.085)
+    y1, y2 = int(h * 0.380), int(h * 0.790)
+    band = img_rgb[y1:y2, x1:x2]
+    if band.size == 0:
+        return None
+
+    mn = band.min(axis=2).astype(np.int16)
+    mx = band.max(axis=2).astype(np.int16)
+    white = (mn > 150) & ((mx - mn) < 50)
+    labeled, n = ndimage.label(white)
+    if n == 0:
+        return None
+
+    band_h = band.shape[0]
+    frame_top: Optional[float] = None
+    frame_bottom: Optional[float] = None
+    tip_y: Optional[float] = None
+    tip_size = 0
+
+    for lbl in range(1, n + 1):
+        ys, _xs = np.where(labeled == lbl)
+        if ys.size < 8:
+            continue
+        height = int(ys.max() - ys.min() + 1)
+        if height > band_h * 0.5:
+            # the bright chrome rails that frame the slot
+            top = float(ys.min())
+            bottom = float(ys.max())
+            frame_top = top if frame_top is None else min(frame_top, top)
+            frame_bottom = bottom if frame_bottom is None else max(frame_bottom, bottom)
+            continue
+        if ys.size > tip_size:
+            tip_size = int(ys.size)
+            tip_y = float(ys.mean())
+
+    if tip_y is None or frame_top is None or frame_bottom is None:
+        return None
+
+    span = frame_bottom - frame_top
+    if span < 40:
+        return None
+    # The tip travels between just inside the top of the frame and just inside
+    # the bottom; these fractions were measured on the desktop client.
+    slot_top = frame_top + span * 0.036
+    slot_bottom = frame_top + span * 0.928
+    power = (tip_y - slot_top) / max(1.0, (slot_bottom - slot_top))
+    return float(max(0.0, min(1.0, power)))
+
+
 class ScreenVision:
     def capture_region(self, left: int, top: int, width: int, height: int) -> Optional[np.ndarray]:
         """Captures a screen region as an RGB numpy array (H, W, 3)."""

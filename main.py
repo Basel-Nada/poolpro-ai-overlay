@@ -34,7 +34,7 @@ from physics import (
     compute_shot_opportunities,
     simulate_shot,
 )
-from vision import ScreenVision, VisionResult
+from vision import ScreenVision, VisionResult, detect_power_bar
 from window_tracker import WindowRect, find_game_window
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -140,6 +140,8 @@ class PoolProApp:
         self._show_table_box = True
         self._show_advisor = False
         self._last_valid_aim_time = 0.0
+        self._detected_power: Optional[float] = None
+        self._detected_power_time = 0.0
         self._held_vision: Optional[VisionResult] = None
         self._last_win_size: Optional[Tuple[int, int]] = None
         self._smooth_aim: Optional[Vec2] = None
@@ -455,6 +457,22 @@ class PoolProApp:
             self._pwr_slider.set(self._power)
             self._pwr_lbl.configure(text=f"{int(self._power * 100)}%")
 
+    def _fresh_detected_power(self) -> Optional[float]:
+        """The power read from the game gauge, if it is recent enough to trust.
+
+        Manual aim mode keeps the slider: the player is planning there, not
+        pulling a cue. Auto-vision also keeps the slider until the cue is
+        actually being pulled, so aiming shows the planned trajectory instead
+        of collapsing to a zero-power dot.
+        """
+        if not self._auto_vision or self._manual_mode or self._detected_power is None:
+            return None
+        if (time.perf_counter() - self._detected_power_time) > 0.5:
+            return None
+        if self._detected_power < 0.03:
+            return None
+        return self._detected_power
+
     def _get_overlay_bounds(self) -> Tuple[int, int, int, int]:
         if self._window_rect is not None:
             wr = self._window_rect
@@ -500,8 +518,14 @@ class PoolProApp:
                 img = self._vision.capture_region(ox, oy, ow, oh)
                 if img is not None:
                     res = self._vision.analyze_table(img, self._table)
+                    # The game's own power gauge, so the stop prediction follows
+                    # the real cue pull instead of the HUD slider.
+                    power = detect_power_bar(img)
                     with self._vision_lock:
                         self._latest_frame_vision = res
+                        if power is not None:
+                            self._detected_power = power
+                            self._detected_power_time = time.perf_counter()
                 time.sleep(0.02)
             else:
                 time.sleep(0.10)
@@ -559,6 +583,17 @@ class PoolProApp:
             self._spin_follow = vres.spin_follow
             self._spin_pad.set_spin(self._spin_side, self._spin_follow)
 
+        power_for_sim = self._power
+        detected = self._fresh_detected_power()
+        if detected is not None:
+            power_for_sim = detected
+        label = f"{int(power_for_sim * 100)}% (game)" if detected is not None else f"{int(self._power * 100)}%"
+        try:
+            if self._pwr_lbl.cget("text") != label:
+                self._pwr_lbl.configure(text=label)
+        except Exception:
+            pass
+
         sim: Optional[SimulationResult] = None
         opportunities: Optional[list[ShotOpportunity]] = None
         if self._table is not None and self._calib_step == 0:
@@ -580,7 +615,7 @@ class PoolProApp:
                 if aim_dir.length() > 3.0:
                     sim = simulate_shot(
                         self._table, cue_p, aim_dir, balls,
-                        power=self._power,
+                        power=power_for_sim,
                         spin_follow=self._spin_follow,
                         spin_side=self._spin_side,
                         max_rail_bounces=self._max_bounces,
@@ -588,7 +623,7 @@ class PoolProApp:
             elif self._auto_vision and vres is not None and vres.cue_pos is not None and vres.aim_dir is not None:
                 sim = simulate_shot(
                     self._table, vres.cue_pos, vres.aim_dir, balls,
-                    power=self._power,
+                    power=power_for_sim,
                     spin_follow=self._spin_follow,
                     spin_side=self._spin_side,
                     max_rail_bounces=self._max_bounces,
