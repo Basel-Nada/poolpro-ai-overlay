@@ -38,6 +38,23 @@ from vision import ScreenVision, VisionResult
 from window_tracker import WindowRect, find_game_window
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poolpro.log")
+
+
+def _log(message: str) -> None:
+    """Append one line to poolpro.log. Launched with pythonw there is no
+    console, so without this a crash leaves no trace at all."""
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+    except Exception:
+        pass
+
+
+def _log_exception(context: str) -> None:
+    import traceback
+
+    _log(f"ERROR in {context}:\n{traceback.format_exc()}")
 
 
 class SpinPad(tk.Canvas):
@@ -139,6 +156,9 @@ class PoolProApp:
         # Manual aim state
         self._manual_cue: Optional[Vec2] = None
         self._manual_mouse: Optional[Vec2] = None
+
+        # Debounced config saving
+        self._config_save_id: Optional[str] = None
 
         # Thread-safe vision sharing
         self._vision_lock = threading.Lock()
@@ -324,6 +344,20 @@ class PoolProApp:
     def _on_power_change(self, val: float) -> None:
         self._power = float(val)
         self._pwr_lbl.configure(text=f"{int(self._power * 100)}%")
+        self._schedule_config_save()
+
+    def _schedule_config_save(self) -> None:
+        """Debounce config writes. The slider fires on every pixel of a drag,
+        which meant a disk write per event."""
+        if self._config_save_id is not None:
+            try:
+                self.root.after_cancel(self._config_save_id)
+            except Exception:
+                pass
+        self._config_save_id = self.root.after(600, self._save_config_now)
+
+    def _save_config_now(self) -> None:
+        self._config_save_id = None
         self._save_config()
 
     def _on_spin_change(self, sx: float, sy: float) -> None:
@@ -430,6 +464,14 @@ class PoolProApp:
         return 0, 0, sw, sh
 
     def _vision_loop(self) -> None:
+        while self._running:
+            try:
+                self._vision_loop_inner()
+            except Exception:
+                _log_exception("_vision_loop")
+                time.sleep(0.25)
+
+    def _vision_loop_inner(self) -> None:
         last_win_check = 0.0
         while self._running:
             now = time.perf_counter()
@@ -467,7 +509,18 @@ class PoolProApp:
     def _tick(self) -> None:
         if not self._running:
             return
+        try:
+            self._render_tick()
+        except Exception:
+            # One bad frame must never stop the render loop. Without this the
+            # overlay froze permanently and the app looked dead while still
+            # running (and silent, because run.bat launches pythonw).
+            _log_exception("_tick")
+        finally:
+            if self._running:
+                self.root.after(45, self._tick)
 
+    def _render_tick(self) -> None:
         # Keep overlay aligned to game window
         ox, oy, ow, oh = self._get_overlay_bounds()
         self.overlay.set_bounds(ox, oy, ow, oh)
@@ -554,8 +607,6 @@ class PoolProApp:
                 show_table_box=self._show_table_box,
                 opportunities=opportunities,
             )
-
-        self.root.after(45, self._tick)
 
     def _load_config(self) -> None:
         if not os.path.exists(CONFIG_PATH):

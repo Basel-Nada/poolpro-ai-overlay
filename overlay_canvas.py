@@ -114,6 +114,7 @@ class LayeredOverlay(tk.Toplevel):
         parent = user32.GetParent(wid)
         self._hwnd = parent if parent else wid
         self._apply_ex_style()
+        self._exclude_from_capture()
 
         try:
             self._font_sm = ImageFont.truetype("segoeui.ttf", 12)
@@ -136,6 +137,18 @@ class LayeredOverlay(tk.Toplevel):
             self._hwnd, HWND_TOPMOST, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
         )
+
+    def _exclude_from_capture(self) -> None:
+        """Keep this window out of screen captures (Windows 10 2004+).
+
+        Without this, BitBlt captures our own overlay drawing and the vision
+        pass can mistake our lines and rings for balls. Fails silently on
+        older Windows builds that do not support the call.
+        """
+        try:
+            user32.SetWindowDisplayAffinity(self._hwnd, WDA_EXCLUDEFROMCAPTURE)
+        except Exception:
+            pass
 
     def set_click_through(self, enabled: bool) -> None:
         if self._click_through != enabled:
@@ -218,6 +231,10 @@ class LayeredOverlay(tk.Toplevel):
             self._push_layered(img)
             return
 
+        # Ball radius for every drawing below (must be defined before the
+        # Shot Advisor block, which uses it to size the ghost-ball rings).
+        r = table.ball_radius
+
         # 2. Table Inner Rail Box & 6 Pockets
         if show_table_box:
             l, t, r_x, b_y = table.left, table.top, table.right, table.bottom
@@ -274,7 +291,6 @@ class LayeredOverlay(tk.Toplevel):
                 )
 
         # 4. Detected Balls
-        r = table.ball_radius
         if show_balls and vision_res is not None:
             for b in vision_res.balls:
                 bx, by = b.pos.x, b.pos.y

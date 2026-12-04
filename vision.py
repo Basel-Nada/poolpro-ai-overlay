@@ -242,7 +242,10 @@ class ScreenVision:
         red_mask = ((h_ch <= 12) | (h_ch >= 165)) & (s_ch > 110) & (v_ch > 100) & (labeled == best_lbl)
         ry_pts, rx_pts = np.where(red_mask)
         if rx_pts.size < 2:
-            return 0.0, 0.0
+            # Unknown, not centre: returning 0.0 reset the user's spin every
+            # time the red dot was missed. None tells the caller to keep the
+            # last value it saw.
+            return None, None
 
         dot_x = float(rx_pts.mean())
         dot_y = float(ry_pts.mean())

@@ -227,6 +227,12 @@ class SimulationResult:
     cue_pocketed: bool
 
 
+# How far the cue ball travels before stopping, in table widths.
+# Tune these two numbers against the real game.
+FULL_POWER_TRAVEL_WIDTHS = 3.3
+MIN_POWER_TRAVEL_WIDTHS = 0.05
+
+
 def simulate_shot(
     table: TableGeometry,
     cue_pos: Vec2,
@@ -266,12 +272,16 @@ def simulate_shot(
     pockets = table.pockets()
     pocket_capture_r = table.pocket_radius
 
-    # Scale speed so power=1.0 travels ~3.2x table width before stopping
     # Friction deceleration: a = mu * g. Distance = v^2 / (2 * a).
-    # Using normalized units relative to table width:
+    # Everything is expressed in table widths so the same tuning works at any
+    # resolution. FULL_POWER_TRAVEL_WIDTHS is the single knob for matching the
+    # real game's power curve.
+    power = max(0.0, min(1.0, power))
     decel = table.width * 0.55
-    max_speed = math.sqrt(2.0 * decel * (table.width * 3.3))
-    initial_speed = max(table.width * 0.25, max_speed * max(0.05, min(1.0, power)))
+    travel_widths = MIN_POWER_TRAVEL_WIDTHS + (
+        FULL_POWER_TRAVEL_WIDTHS - MIN_POWER_TRAVEL_WIDTHS
+    ) * (power ** 2)
+    initial_speed = math.sqrt(2.0 * decel * (table.width * travel_widths))
 
     # Clone balls for simulation
     sim_balls: List[Ball] = []
@@ -415,6 +425,7 @@ def simulate_shot(
                         rel_vel = b1.vel - b2.vel
                         vel_along_normal = rel_vel.dot(normal)
                         if vel_along_normal > 0:
+                            is_first_cue_contact = (not cue_first_impact_done) and (b1.is_cue or b2.is_cue)
                             # Record first cue-ball impact for ghost ball & tangent line
                             if not cue_first_impact_done and (b1.is_cue or b2.is_cue):
                                 cue_first_impact_done = True
@@ -437,8 +448,11 @@ def simulate_shot(
                             b1.vel = b1.vel - normal * impulse
                             b2.vel = b2.vel + normal * impulse
 
-                            # Apply follow/draw spin on first cue-ball impact
-                            if (b1.is_cue or b2.is_cue) and abs(spin_follow) > 0.01:
+                            # Apply follow/draw spin only on the FIRST cue-ball
+                            # contact. Applying it on every contact multiplied
+                            # the effect and sent the cue ball somewhere the
+                            # real shot never goes.
+                            if is_first_cue_contact and abs(spin_follow) > 0.01:
                                 cue_b = b1 if b1.is_cue else b2
                                 shot_n = (b2.pos - b1.pos).normalized() if b1.is_cue else (b1.pos - b2.pos).normalized()
                                 # Transfer follow/draw along shot direction
@@ -480,10 +494,19 @@ def simulate_shot(
                 final_positions[b.id] = b.pos.tuple()
 
     cue_path = paths.pop(0, [cue_pos.tuple()])
-    # Keep only object ball paths that actually moved
+    # Keep object ball paths that actually travelled. This must use the length
+    # of the path, not the start-to-end displacement: a ball that runs out to a
+    # rail and comes back near where it started has still travelled a long way,
+    # and dropping it would hide its trajectory from the overlay.
+    def _path_length(pts):
+        return sum(
+            math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+            for i in range(len(pts) - 1)
+        )
+
     moved_ball_paths = {
         bid: pts for bid, pts in paths.items()
-        if len(pts) >= 2 and ((pts[0][0] - pts[-1][0]) ** 2 + (pts[0][1] - pts[-1][1]) ** 2 > 4.0)
+        if len(pts) >= 2 and _path_length(pts) > 4.0
     }
 
     return SimulationResult(
