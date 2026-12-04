@@ -511,3 +511,87 @@ class ScreenVision:
         scores = (hits * weights[None, :]).sum(axis=1) / weights.sum()
         idx = int(np.argmax(scores))
         return float(angles_deg[idx]), float(scores[idx])
+
+
+# How far back the cue stick is pulled at full power, in cue-ball radii.
+# NOT MEASURED. This is a placeholder: it must be calibrated against a
+# screenshot of a real full-power pull on the web build (8ballpool.com).
+MAX_PULL_RADII = 1.5
+
+
+def detect_cue_pull(
+    img_rgb: np.ndarray,
+    table: TableGeometry,
+    cue_pos: Optional[Vec2],
+    aim_dir: Optional[Vec2],
+) -> Optional[float]:
+    """
+    Reads shot power from how far the cue stick is pulled back from the cue ball.
+
+    Used when the game has no power gauge (the web build). The stick is a long,
+    thin, light-brown shape lying behind the cue ball, opposite the aim
+    direction. We walk back along that line, find where the stick starts (its
+    tip), and measure the centre-to-tip distance d. At rest the tip touches the
+    ball (d = radius), so pull = d - radius = 0. The result is
+    pull / (MAX_PULL_RADII * radius), clamped to 0..1.
+
+    Returns None when there is no cue ball or aim direction, or when no stick is
+    found along the aim line, so callers never get a made-up number.
+    """
+    if cue_pos is None or aim_dir is None:
+        return None
+    n = aim_dir.length()
+    if n < 1e-6:
+        return None
+    r = float(table.ball_radius)
+    h, w = img_rgb.shape[:2]
+    ux, uy = -aim_dir.x / n, -aim_dir.y / n      # unit vector pointing back from the ball
+    px, py = -uy, ux                              # perpendicular
+
+    ts = np.arange(float(int(0.4 * r)), 16.0 * r, 0.5)
+    offs = np.linspace(-0.4 * r, 0.4 * r, 5)
+    xs = cue_pos.x + ux * ts[:, None] + px * offs[None, :]
+    ys = cue_pos.y + uy * ts[:, None] + py * offs[None, :]
+    xi = np.round(xs).astype(np.int32)
+    yi = np.round(ys).astype(np.int32)
+    inside = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+    px_rgb = img_rgb[np.clip(yi, 0, h - 1), np.clip(xi, 0, w - 1)].astype(np.int16)
+    red, grn, blu = px_rgb[..., 0], px_rgb[..., 1], px_rgb[..., 2]
+    # Light brown / wood: red clearly above blue, red >= green >= blue, bright enough.
+    # These colour limits are a first guess from the desktop art, not measured on the web build.
+    wood = (red > 140) & ((red - blu) > 50) & (red >= grn + 10) & (grn >= blu) & inside
+    present = wood.mean(axis=1) >= 0.6
+
+    # Bridge gaps of up to a few pixels (stick highlights), then take the first long run.
+    bridged = ndimage.binary_closing(present, structure=np.ones(9, dtype=bool))
+    labeled, count = ndimage.label(bridged)
+    min_len = 4.0 * r
+    for lbl in range(1, count + 1):
+        idx = np.where(labeled == lbl)[0]
+        if idx.size < min_len:
+            continue
+        own = idx[present[idx]]
+        if own.size == 0:
+            continue
+        d = float(ts[own[0]])
+        pull = max(0.0, d - r)
+        return float(max(0.0, min(1.0, pull / (MAX_PULL_RADII * r))))
+    return None
+
+
+def read_shot_power(
+    img_rgb: np.ndarray,
+    table: Optional[TableGeometry],
+    cue_pos: Optional[Vec2],
+    aim_dir: Optional[Vec2],
+) -> Optional[float]:
+    """Shot power 0..1: the game's gauge when on screen, else the cue-stick pull.
+
+    Returns None when neither can be read.
+    """
+    power = detect_power_bar(img_rgb)
+    if power is not None:
+        return power
+    if table is None:
+        return None
+    return detect_cue_pull(img_rgb, table, cue_pos, aim_dir)

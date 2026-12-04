@@ -34,7 +34,7 @@ from physics import (
     compute_shot_opportunities,
     simulate_shot,
 )
-from vision import ScreenVision, VisionResult, detect_power_bar
+from vision import ScreenVision, VisionResult, read_shot_power
 from window_tracker import WindowRect, find_game_window
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -518,9 +518,10 @@ class PoolProApp:
                 img = self._vision.capture_region(ox, oy, ow, oh)
                 if img is not None:
                     res = self._vision.analyze_table(img, self._table)
-                    # The game's own power gauge, so the stop prediction follows
-                    # the real cue pull instead of the HUD slider.
-                    power = detect_power_bar(img)
+                    # The game's own power gauge (desktop app), or the cue-stick pull
+                    # when there is no gauge (web build), so the stop prediction
+                    # follows the real cue pull instead of the HUD slider.
+                    power = read_shot_power(img, self._table, res.cue_pos, res.aim_dir)
                     with self._vision_lock:
                         self._latest_frame_vision = res
                         if power is not None:
