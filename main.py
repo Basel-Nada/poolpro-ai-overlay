@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import threading
 import time
@@ -23,6 +24,7 @@ except Exception:
 
 import customtkinter as ctk
 import keyboard
+import numpy as np
 
 from overlay_canvas import LayeredOverlay
 from physics import (
@@ -34,7 +36,13 @@ from physics import (
     compute_shot_opportunities,
     simulate_shot,
 )
-from vision import ScreenVision, VisionResult, read_shot_power
+from vision import (
+    FELT_MIN_COVERAGE,
+    ScreenVision,
+    VisionResult,
+    felt_coverage,
+    read_shot_power_source,
+)
 from window_tracker import WindowRect, find_game_window
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -139,10 +147,20 @@ class PoolProApp:
         self._show_balls = False
         self._show_table_box = True
         self._show_advisor = False
-        self._last_valid_aim_time = 0.0
         self._detected_power: Optional[float] = None
         self._detected_power_time = 0.0
-        self._held_vision: Optional[VisionResult] = None
+        # Vision worker state (only the worker thread touches these)
+        self._felt_ref_hue: Optional[int] = None
+        self._last_fp: Optional[np.ndarray] = None
+        self._good_vision: Optional[VisionResult] = None
+        self._cue_miss = 0
+        self._ball_drop = 0
+        self._last_power_log = 0.0
+        # Published to the render loop under _vision_lock
+        self._vision_time = 0.0
+        self._scene_ok = True
+        self._sim_cache_key = None
+        self._sim_cache: Optional[SimulationResult] = None
         self._last_win_size: Optional[Tuple[int, int]] = None
         self._smooth_aim: Optional[Vec2] = None
 
@@ -150,6 +168,7 @@ class PoolProApp:
         self._spin_follow = 0.0
         self._spin_side = 0.0
         self._max_bounces = 4
+        self._capture_excluded = True  # overlay hidden from screenshots (F6 toggles)
 
         # Calibration state
         self._calib_step = 0
@@ -177,6 +196,7 @@ class PoolProApp:
             on_mouse_wheel=self._on_overlay_wheel,
         )
 
+        self.overlay.set_capture_excluded(self._capture_excluded)
         self._build_hud()
         self._register_hotkeys()
 
@@ -317,9 +337,12 @@ class PoolProApp:
         ).pack(anchor="w", pady=2)
 
         # Footer Hotkeys
+        self._capture_lbl = ctk.CTkLabel(outer, text="", font=("Segoe UI", 9, "bold"))
+        self._capture_lbl.pack(side="bottom", pady=(0, 0))
+        self._refresh_capture_label()
         footer = ctk.CTkLabel(
             outer,
-            text="F1: Calibrate  |  F2: Manual Aim  |  F3: Vision  |  F4: Hide",
+            text="F1: Calibrate | F2: Manual | F3: Vision | F4: Hide | F6: Capture",
             font=("Segoe UI", 9), text_color="#64748B"
         )
         footer.pack(side="bottom", pady=(2, 8))
@@ -339,6 +362,7 @@ class PoolProApp:
             keyboard.add_hotkey("f2", lambda: self.root.after(0, self.toggle_manual_mode))
             keyboard.add_hotkey("f3", lambda: self.root.after(0, self.toggle_auto_vision))
             keyboard.add_hotkey("f4", lambda: self.root.after(0, self.toggle_overlay_visible))
+            keyboard.add_hotkey("f6", lambda: self.root.after(0, self.toggle_capture_excluded))
             keyboard.add_hotkey("esc", lambda: self.root.after(0, self.cancel_calibration))
         except Exception:
             pass
@@ -385,6 +409,22 @@ class PoolProApp:
         self._manual_mode = not self._manual_mode
         self._var_manual.set(self._manual_mode)
         self._sync_click_through()
+
+    def _refresh_capture_label(self) -> None:
+        try:
+            if self._capture_excluded:
+                self._capture_lbl.configure(text="F6 Capture: HIDDEN (screenshots won't show overlay)", text_color="#64748B")
+            else:
+                self._capture_lbl.configure(text="F6 Capture: VISIBLE (screenshots show overlay)", text_color="#FFB800")
+        except Exception:
+            pass
+
+    def toggle_capture_excluded(self) -> None:
+        """F6: let screenshots see the overlay (False) or hide it from them (True)."""
+        self._capture_excluded = not self._capture_excluded
+        self.overlay.set_capture_excluded(self._capture_excluded)
+        self._refresh_capture_label()
+        self._save_config()
 
     def toggle_overlay_visible(self) -> None:
         self._overlay_visible = not self._overlay_visible
@@ -510,6 +550,8 @@ class PoolProApp:
                             detected = self._vision.auto_detect_table(img)
                             if detected is not None:
                                 self._table = detected
+                                self._felt_ref_hue = None
+                                self._good_vision = None
                                 self._last_win_size = cur_sz
                                 self._save_config()
 
@@ -517,19 +559,132 @@ class PoolProApp:
                 ox, oy, ow, oh = self._get_overlay_bounds()
                 img = self._vision.capture_region(ox, oy, ow, oh)
                 if img is not None:
-                    res = self._vision.analyze_table(img, self._table)
-                    # The game's own power gauge (desktop app), or the cue-stick pull
-                    # when there is no gauge (web build), so the stop prediction
-                    # follows the real cue pull instead of the HUD slider.
-                    power = read_shot_power(img, self._table, res.cue_pos, res.aim_dir)
-                    with self._vision_lock:
-                        self._latest_frame_vision = res
-                        if power is not None:
-                            self._detected_power = power
-                            self._detected_power_time = time.perf_counter()
+                    self._process_frame(img)
                 time.sleep(0.02)
             else:
                 time.sleep(0.10)
+
+    def _process_frame(self, img: np.ndarray) -> None:
+        """Analyse one captured frame and publish the result for the render loop.
+
+        The table is detected once (and again only when the window size changes);
+        here we only read balls, power and spin. An identical frame is not
+        analysed again, and a worse reading never replaces a good one for a frame
+        or two, so the overlay does not flicker.
+        """
+        table = self._table
+        now = time.perf_counter()
+        fp = img[::8, ::8].astype(np.int16)
+        if (
+            self._last_fp is not None
+            and fp.shape == self._last_fp.shape
+            and float(np.abs(fp - self._last_fp).mean()) < 0.35
+        ):
+            # Nothing moved: keep the published result alive and fresh.
+            with self._vision_lock:
+                self._vision_time = now
+                if self._detected_power is not None:
+                    self._detected_power_time = now
+            return
+        self._last_fp = fp
+
+        cov, ref = felt_coverage(img, table, self._felt_ref_hue)
+        scene_ok = cov >= FELT_MIN_COVERAGE
+        res: Optional[VisionResult] = None
+        power: Optional[float] = None
+        src = "none"
+        if scene_ok:
+            res = self._vision.analyze_table(img, table)
+            if self._felt_ref_hue is None and ref is not None and res.cue_pos is not None:
+                self._felt_ref_hue = ref
+            # The game's own gauge (desktop app) or the cue-stick pull (web build).
+            power, src = read_shot_power_source(img, table, res.cue_pos, res.aim_dir)
+        published = self._merge_vision(res)
+
+        with self._vision_lock:
+            self._latest_frame_vision = published
+            self._scene_ok = scene_ok
+            self._vision_time = now
+            if power is not None:
+                self._detected_power = power
+                self._detected_power_time = now
+            elif not scene_ok:
+                self._detected_power = None
+        if now - self._last_power_log > 2.0:
+            self._last_power_log = now
+            _log(
+                f"vision: scene_ok={scene_ok} felt={cov:.2f} cue={'y' if published and published.cue_pos else 'n'} "
+                f"balls={len(published.balls) if published else 0} power={'none' if power is None else f'{power:.2f}'} src={src}"
+            )
+
+    def _merge_vision(self, res: Optional[VisionResult]) -> Optional[VisionResult]:
+        """Fold a new detection into the last good one.
+
+        - A frame with no cue ball keeps the last cue position for ~8 frames, then
+          gives up, so a potted cue ball stops being drawn instead of lingering.
+        - A frame that finds fewer balls than before is only believed after 4 in a
+          row (a ball can really be potted), so a partial frame does not replace
+          a good one.
+        - Ball and cue positions that moved by less than a couple of pixels keep
+          their old values, so the overlay does not shimmer.
+        """
+        if res is None:
+            self._good_vision = None
+            self._cue_miss = 0
+            self._ball_drop = 0
+            return None
+        good = self._good_vision
+        cue = res.cue_pos
+        if cue is None:
+            self._cue_miss += 1
+            if good is not None and good.cue_pos is not None and self._cue_miss <= 8:
+                cue = good.cue_pos
+        else:
+            self._cue_miss = 0
+            if good is not None and good.cue_pos is not None and \
+                    math.hypot(cue.x - good.cue_pos.x, cue.y - good.cue_pos.y) < 1.5:
+                cue = good.cue_pos
+
+        balls = res.balls
+        if len(balls) > 15 and good is not None:
+            balls = good.balls  # more balls than a table holds: a bad frame
+        elif good is not None:
+            if len(balls) < len(good.balls):
+                self._ball_drop += 1
+                if self._ball_drop < 4:
+                    balls = good.balls
+                else:
+                    self._ball_drop = 0
+            else:
+                self._ball_drop = 0
+                if len(balls) == len(good.balls) and self._same_balls(balls, good.balls):
+                    balls = good.balls
+
+        merged = VisionResult(
+            cue_pos=cue,
+            aim_dir=res.aim_dir,
+            balls=balls,
+            confidence=res.confidence,
+            spin_side=res.spin_side,
+            spin_follow=res.spin_follow,
+        )
+        if cue is not None:
+            self._good_vision = merged
+        return merged
+
+    @staticmethod
+    def _same_balls(a, b, tol: float = 2.5) -> bool:
+        left = list(b)
+        for ball in a:
+            hit = None
+            for other in left:
+                if math.hypot(ball.pos.x - other.pos.x, ball.pos.y - other.pos.y) <= tol:
+                    hit = other
+                    break
+            if hit is None:
+                return False
+            left.remove(hit)
+        return True
 
     def _tick(self) -> None:
         if not self._running:
@@ -557,8 +712,25 @@ class PoolProApp:
 
         with self._vision_lock:
             vres = self._latest_frame_vision
+            vtime = self._vision_time
+            scene_ok = self._scene_ok
 
         now = time.perf_counter()
+        # Draw nothing rather than a prediction from a remembered position: when
+        # the frame is a menu or shop, the reading is stale, or the cue ball is gone
+        # (potted), the overlay stays blank.
+        suppress = False
+        if self._auto_vision and self._table is not None and self._calib_step == 0:
+            if (
+                vres is None
+                or not scene_ok
+                or (now - vtime) > 0.6
+                or vres.cue_pos is None
+            ):
+                suppress = True
+                vres = None
+                self._smooth_aim = None
+
         if vres is not None and vres.cue_pos is not None and vres.aim_dir is not None:
             # Only smooth tiny <= 0.6 deg jitter; snap instantly on real mouse movement
             if self._smooth_aim is not None and self._smooth_aim.dot(vres.aim_dir) > 0.99994:
@@ -574,10 +746,6 @@ class PoolProApp:
                 spin_side=vres.spin_side,
                 spin_follow=vres.spin_follow,
             )
-            self._held_vision = vres
-            self._last_valid_aim_time = now
-        elif (now - self._last_valid_aim_time) < 0.14 and self._held_vision is not None:
-            vres = self._held_vision
 
         if self._auto_vision and vres is not None and vres.spin_side is not None and vres.spin_follow is not None:
             self._spin_side = vres.spin_side
@@ -614,21 +782,9 @@ class PoolProApp:
                 aim_target = self._manual_mouse or Vec2(cue_p.x + 120.0, cue_p.y)
                 aim_dir = aim_target - cue_p
                 if aim_dir.length() > 3.0:
-                    sim = simulate_shot(
-                        self._table, cue_p, aim_dir, balls,
-                        power=power_for_sim,
-                        spin_follow=self._spin_follow,
-                        spin_side=self._spin_side,
-                        max_rail_bounces=self._max_bounces,
-                    )
+                    sim = self._simulate(cue_p, aim_dir, balls, power_for_sim)
             elif self._auto_vision and vres is not None and vres.cue_pos is not None and vres.aim_dir is not None:
-                sim = simulate_shot(
-                    self._table, vres.cue_pos, vres.aim_dir, balls,
-                    power=power_for_sim,
-                    spin_follow=self._spin_follow,
-                    spin_side=self._spin_side,
-                    max_rail_bounces=self._max_bounces,
-                )
+                sim = self._simulate(vres.cue_pos, vres.aim_dir, balls, power_for_sim)
 
         if self._overlay_visible:
             self.overlay.render_frame(
@@ -642,7 +798,28 @@ class PoolProApp:
                 show_balls=self._show_balls,
                 show_table_box=self._show_table_box,
                 opportunities=opportunities,
+                suppress=suppress,
             )
+
+    def _simulate(self, cue: Vec2, aim: Vec2, balls, power: float) -> SimulationResult:
+        """simulate_shot, reusing the last result while its inputs are unchanged."""
+        key = (
+            id(self._table), round(cue.x, 1), round(cue.y, 1), round(aim.x, 3), round(aim.y, 3),
+            round(power, 3), round(self._spin_follow, 2), round(self._spin_side, 2), self._max_bounces,
+            tuple((round(b.pos.x, 1), round(b.pos.y, 1)) for b in balls),
+        )
+        if key == self._sim_cache_key and self._sim_cache is not None:
+            return self._sim_cache
+        sim = simulate_shot(
+            self._table, cue, aim, balls,
+            power=power,
+            spin_follow=self._spin_follow,
+            spin_side=self._spin_side,
+            max_rail_bounces=self._max_bounces,
+        )
+        self._sim_cache_key = key
+        self._sim_cache = sim
+        return sim
 
     def _load_config(self) -> None:
         if not os.path.exists(CONFIG_PATH):
@@ -656,6 +833,7 @@ class PoolProApp:
                 self._last_win_size = (int(data["win_size"][0]), int(data["win_size"][1]))
             self._power = float(data.get("power", self._power))
             self._max_bounces = int(data.get("max_bounces", self._max_bounces))
+            self._capture_excluded = bool(data.get("capture_excluded", True))
         except Exception:
             pass
 
@@ -666,6 +844,7 @@ class PoolProApp:
                 "win_size": list(self._last_win_size) if self._last_win_size else None,
                 "power": self._power,
                 "max_bounces": self._max_bounces,
+                "capture_excluded": self._capture_excluded,
             }
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)

@@ -147,6 +147,13 @@ def detect_power_bar(img_rgb: np.ndarray) -> Optional[float]:
     return float(max(0.0, min(1.0, power)))
 
 
+# Local felt test (see analyze_table). Colours are 0..255 RGB.
+FELT_SEED_HUE_TOL = 7       # hue distance for pixels trusted as felt
+FELT_LOCAL_DIST = 55.0      # max RGB distance from the local felt colour to count as felt
+BALL_MAX_ELONGATION = 3.6   # a longer, thinner blob than this is the cue stick
+BALL_MIN_CONTRAST = 40.0    # min RGB distance between a ball's centre and the felt just outside it
+
+
 class ScreenVision:
     def capture_region(self, left: int, top: int, width: int, height: int) -> Optional[np.ndarray]:
         """Captures a screen region as an RGB numpy array (H, W, 3)."""
@@ -345,21 +352,38 @@ class ScreenVision:
 
         h_ch, s_ch, v_ch = rgb_to_hsv_fast(crop)
 
-        # 1. Estimate felt mask (handles spotlight gradient cleanly without false rail/overlay blobs)
+        # 1. Estimate the felt mask LOCALLY. A global colour window cannot work: the
+        # spotlight washes the centre of the felt out (saturation ~115 vs ~170 at the
+        # rails) while a blue ball has nearly the felt's hue. Instead, take only pixels
+        # that are clearly felt-hued as seeds, spread them into a smooth local felt
+        # colour, and call a pixel "not felt" when it differs from the felt colour
+        # right around it. The gradient is followed; a blue ball still stands out.
         valid_mask = (s_ch > 50) & (v_ch > 70)
         valid_hues = h_ch[valid_mask]
         if valid_hues.size > 80:
             dom_hue = int(np.argmax(np.bincount(valid_hues, minlength=180)))
-            felt_samples = valid_mask & (np.abs(h_ch.astype(np.int16) - dom_hue) <= 10)
-            med_s = float(np.median(s_ch[felt_samples])) if felt_samples.any() else 150.0
-
             hue_diff = np.abs(h_ch.astype(np.int16) - dom_hue)
             hue_diff = np.minimum(hue_diff, 180 - hue_diff)
-            s_diff = np.abs(s_ch.astype(np.int16) - med_s)
-            felt_mask = (hue_diff <= 14) & (s_diff <= 110) & (v_ch > 68)
+            seed = ((hue_diff <= FELT_SEED_HUE_TOL) & (s_ch > 60) & (v_ch > 68)).astype(np.float32)
+            sigma = max(3.0, rs * 2.5)
+            den = ndimage.gaussian_filter(seed, sigma)
+            crop_f = crop.astype(np.float32)
+            bg = np.stack(
+                [ndimage.gaussian_filter(crop_f[..., c] * seed, sigma) for c in range(3)], axis=-1
+            ) / np.maximum(den[..., None], 1e-3)
+            local_dist = np.sqrt(((crop_f - bg) ** 2).sum(axis=-1))
+            felt_mask = (local_dist <= FELT_LOCAL_DIST) & (den > 0.04)
             # Ignore our own Neon Cyan overlay pixels so they are never treated as balls
             cyan_overlay = (h_ch >= 84) & (h_ch <= 100) & (s_ch > 185) & (v_ch > 180)
             felt_mask = felt_mask | cyan_overlay
+            # The cushion lip sits on the edge of the rectangle. Ignore a thin band
+            # along it (less than a ball radius) so it cannot fuse with a ball by the rail.
+            yy_c, xx_c = np.mgrid[0:crop.shape[0], 0:crop.shape[1]]
+            gx_c = xx_c * step + x1
+            gy_c = yy_c * step + y1
+            edge = r * 0.7
+            outside = (gx_c < table.left + edge) | (gx_c > table.right - edge) | (gy_c < table.top + edge) | (gy_c > table.bottom - edge)
+            felt_mask = felt_mask | outside
         else:
             felt_mask = np.zeros(crop.shape[:2], dtype=bool)
 
@@ -371,6 +395,7 @@ class ScreenVision:
         clean_blobs = ndimage.binary_opening(non_felt, structure=small_circ)
 
         dist_map = ndimage.distance_transform_edt(clean_blobs)
+        labeled_blobs, _ = ndimage.label(clean_blobs)
         win_size = max(5, int(rs * 1.55) | 1)
         local_max = (dist_map == ndimage.maximum_filter(dist_map, size=win_size)) & (dist_map >= rs * 0.55)
         peak_ys, peak_xs = np.where(local_max)
@@ -410,6 +435,19 @@ class ScreenVision:
                     continue
 
             dist_ratio = float(dist_map[py, px]) / max(1.0, rs)
+
+            # Local contrast: the centre disk must differ from the felt right around
+            # the ball. Felt, spotlight and shadow differ from their surroundings by
+            # almost nothing; a ball (even a blue one) does.
+            contrast, inner_rgb = self._ring_contrast(crop, px, py, rs)
+            # Compactness: a ball is a round blob; the cue stick is a long thin one.
+            compact = self._blob_compactness(labeled_blobs, px, py, rs)
+            elong = self._blob_elongation(labeled_blobs, px, py, rs)
+            if contrast < BALL_MIN_CONTRAST or compact < 0.5 or dist_ratio < 0.6:
+                continue
+            if elong > BALL_MAX_ELONGATION:
+                continue  # long thin object: the cue stick, never a ball
+
             rgb = crop[sy1:sy2, sx1:sx2].mean(axis=(0, 1))
             color = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
             candidates.append((gx, gy, white_frac, dist_ratio, color))
@@ -458,6 +496,61 @@ class ScreenVision:
             spin_side=spin_side,
             spin_follow=spin_follow,
         )
+
+    @staticmethod
+    def _ring_contrast(crop: np.ndarray, px: int, py: int, rs: float):
+        """RGB distance between the median colour of the inner disk (0.6 r) and of
+        the ring just outside the ball (1.15 to 1.6 r)."""
+        outer = int(math.ceil(rs * 1.6)) + 1
+        y1, y2 = max(0, py - outer), min(crop.shape[0], py + outer + 1)
+        x1, x2 = max(0, px - outer), min(crop.shape[1], px + outer + 1)
+        win = crop[y1:y2, x1:x2].reshape(-1, 3).astype(np.float32)
+        yy, xx = np.mgrid[y1:y2, x1:x2]
+        d = np.hypot(yy - py, xx - px).reshape(-1)
+        inner = win[d <= rs * 0.6]
+        ring = win[(d >= rs * 1.15) & (d <= rs * 1.6)]
+        if inner.shape[0] < 3 or ring.shape[0] < 6:
+            return 0.0, (0.0, 0.0, 0.0)
+        inner_med = np.median(inner, axis=0)
+        contrast = float(np.linalg.norm(inner_med - np.median(ring, axis=0)))
+        return contrast, (float(inner_med[0]), float(inner_med[1]), float(inner_med[2]))
+
+    @staticmethod
+    def _blob_elongation(labeled: np.ndarray, px: int, py: int, rs: float) -> float:
+        """Length / width of the blob under (px, py) within 4 r of it (PCA). A ball, even
+        touching another ball, is about 1 to 2.5; a cue stick running through is much more."""
+        lab = labeled[py, px]
+        if lab == 0:
+            return 1.0
+        win_r = int(math.ceil(rs * 4.0))
+        y1, y2 = max(0, py - win_r), min(labeled.shape[0], py + win_r + 1)
+        x1, x2 = max(0, px - win_r), min(labeled.shape[1], px + win_r + 1)
+        comp = labeled[y1:y2, x1:x2] == lab
+        yy, xx = np.mgrid[y1:y2, x1:x2]
+        keep = comp & (np.hypot(yy - py, xx - px) <= rs * 4.0)
+        if keep.sum() < 6:
+            return 1.0
+        pts = np.stack([xx[keep], yy[keep]], axis=1).astype(np.float64)
+        ev = np.linalg.eigvalsh(np.cov(pts.T))
+        return float(math.sqrt(max(ev[1], 1e-9) / max(ev[0], 1e-9)))
+
+    @staticmethod
+    def _blob_compactness(labeled: np.ndarray, px: int, py: int, rs: float) -> float:
+        """Share of the blob under (px, py), within 2.2 r of it, that lies inside a
+        ball-sized disk (1.3 r). About 1 for an isolated ball, low for a stick."""
+        lab = labeled[py, px]
+        if lab == 0:
+            return 0.0
+        win_r = int(math.ceil(rs * 2.2))
+        y1, y2 = max(0, py - win_r), min(labeled.shape[0], py + win_r + 1)
+        x1, x2 = max(0, px - win_r), min(labeled.shape[1], px + win_r + 1)
+        comp = labeled[y1:y2, x1:x2] == lab
+        yy, xx = np.mgrid[y1:y2, x1:x2]
+        d = np.hypot(yy - py, xx - px)
+        total = float(comp[d <= rs * 2.2].sum())
+        if total <= 0:
+            return 0.0
+        return float(comp[d <= rs * 1.3].sum()) / total
 
     def _detect_aim_direction(
         self,
@@ -579,6 +672,35 @@ def detect_cue_pull(
     return None
 
 
+# A cue-pull reading at or above this is treated as "out of calibration" and
+# discarded. MAX_PULL_RADII is an uncalibrated guess, so a stick that simply
+# rests farther from the ball than guessed would otherwise pin power at 100%
+# for every frame. Returning None sends the caller back to the drag pad.
+CUE_PULL_UNTRUSTED_ABOVE = 0.98
+
+
+def read_shot_power_source(
+    img_rgb: np.ndarray,
+    table: Optional[TableGeometry],
+    cue_pos: Optional[Vec2],
+    aim_dir: Optional[Vec2],
+) -> Tuple[Optional[float], str]:
+    """Shot power 0..1 and where it came from: "gauge", "pull" or "none".
+
+    The game's gauge is used when on screen, else the cue-stick pull. Returns
+    (None, "none") when neither can be read.
+    """
+    power = detect_power_bar(img_rgb)
+    if power is not None:
+        return power, "gauge"
+    if table is None:
+        return None, "none"
+    pull = detect_cue_pull(img_rgb, table, cue_pos, aim_dir)
+    if pull is None or pull >= CUE_PULL_UNTRUSTED_ABOVE:
+        return None, "none"
+    return pull, "pull"
+
+
 def read_shot_power(
     img_rgb: np.ndarray,
     table: Optional[TableGeometry],
@@ -589,9 +711,37 @@ def read_shot_power(
 
     Returns None when neither can be read.
     """
-    power = detect_power_bar(img_rgb)
-    if power is not None:
-        return power
-    if table is None:
-        return None
-    return detect_cue_pull(img_rgb, table, cue_pos, aim_dir)
+    return read_shot_power_source(img_rgb, table, cue_pos, aim_dir)[0]
+
+
+# Below this share of felt-coloured pixels inside the table rectangle the frame
+# is not a table view (menu, shop, cue selection) and nothing should be drawn.
+FELT_MIN_COVERAGE = 0.45
+
+
+def felt_coverage(
+    img_rgb: np.ndarray,
+    table: TableGeometry,
+    ref_hue: Optional[int] = None,
+) -> Tuple[float, Optional[int]]:
+    """Share of the table rectangle that is felt-coloured, and the felt hue used.
+
+    With no reference hue the dominant hue of the rectangle is used (so the
+    first frame of a table view sets it). Pass the remembered hue afterwards so
+    a menu that happens to be one flat colour is not mistaken for felt.
+    """
+    h, w = img_rgb.shape[:2]
+    x1, x2 = max(0, int(table.left)), min(w, int(table.right))
+    y1, y2 = max(0, int(table.top)), min(h, int(table.bottom))
+    if x2 - x1 < 40 or y2 - y1 < 40:
+        return 0.0, ref_hue
+    crop = img_rgb[y1:y2:4, x1:x2:4]
+    h_ch, s_ch, v_ch = rgb_to_hsv_fast(crop)
+    valid = (s_ch > 50) & (v_ch > 70)
+    if ref_hue is None:
+        if int(valid.sum()) < 80:
+            return 0.0, None
+        ref_hue = int(np.argmax(np.bincount(h_ch[valid].astype(np.int64), minlength=180)))
+    hd = np.abs(h_ch.astype(np.int16) - int(ref_hue))
+    hd = np.minimum(hd, 180 - hd)
+    return float(((hd <= 14) & valid).mean()), int(ref_hue)

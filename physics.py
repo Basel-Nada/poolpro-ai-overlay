@@ -522,3 +522,65 @@ def simulate_shot(
         cue_final_pos=cue_final_pos,
         cue_pocketed=cue_pocketed,
     )
+
+
+@dataclass
+class ShotSummary:
+    """The few strokes worth drawing: where the shot goes and where balls stop."""
+    cue_to_impact: List[Tuple[float, float]]
+    cue_after: List[Tuple[float, float]]
+    object_path: List[Tuple[float, float]]
+    object_id: Optional[int]
+    object_pocketed: bool
+    # (x, y, colour, is_first_hit_ball) for every object ball that moves and stops on the table
+    rests: List[Tuple[float, float, Tuple[int, int, int], bool]]
+
+
+def _first_rail_vertex(pts, bounces, ball_id: int, after: int = 0) -> Optional[int]:
+    """Index of the first path vertex (after `after`) where this ball hit a rail."""
+    rails = [b.pos for b in bounces if b.ball_id == ball_id and b.kind == "rail"]
+    for i in range(max(1, after + 1), len(pts)):
+        px, py = pts[i]
+        for rp in rails:
+            if abs(px - rp.x) < 0.01 and abs(py - rp.y) < 0.01:
+                return i
+    return None
+
+
+def summarize_shot(sim: SimulationResult) -> ShotSummary:
+    """Reduce a full multi-rail simulation to what a player reads at a glance.
+
+    Keeps the cue ball's path to its first contact, its first leg after the
+    contact, the first object ball's path up to its first cushion, and the
+    resting position of every ball that moves. Later cushion rebounds are
+    dropped: they are what turned the overlay into a web of crossing lines.
+    """
+    cue = list(sim.cue_path)
+    cue_to_impact = cue
+    cue_after: List[Tuple[float, float]] = []
+    if sim.ghost_ball_pos is not None and len(cue) >= 2:
+        gx, gy = sim.ghost_ball_pos
+        idx = min(range(len(cue)), key=lambda i: (cue[i][0] - gx) ** 2 + (cue[i][1] - gy) ** 2)
+        cue_to_impact = cue[: idx + 1]
+        end = _first_rail_vertex(cue, sim.bounces, 0, after=idx)
+        cue_after = cue[idx: (end + 1) if end is not None else len(cue)]
+    else:
+        end = _first_rail_vertex(cue, sim.bounces, 0)
+        if end is not None:
+            cue_to_impact = cue[: end + 1]
+
+    obj_id = sim.first_hit_ball_id
+    obj_path: List[Tuple[float, float]] = []
+    obj_pocketed = False
+    if obj_id is not None and obj_id in sim.ball_paths:
+        full = list(sim.ball_paths[obj_id])
+        end = _first_rail_vertex(full, sim.bounces, obj_id)
+        obj_path = full[: end + 1] if end is not None else full
+        obj_pocketed = obj_id not in sim.final_positions
+
+    rests: List[Tuple[float, float, Tuple[int, int, int], bool]] = []
+    for bid, (fx, fy) in sim.final_positions.items():
+        if bid in sim.ball_paths:
+            rests.append((fx, fy, sim.ball_colors.get(bid, (255, 200, 40)), bid == obj_id))
+
+    return ShotSummary(cue_to_impact, cue_after, obj_path, obj_id, obj_pocketed, rests)

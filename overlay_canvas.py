@@ -15,7 +15,7 @@ from typing import Callable, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from physics import ShotOpportunity, SimulationResult, TableGeometry, Vec2
+from physics import ShotOpportunity, SimulationResult, TableGeometry, Vec2, summarize_shot
 from vision import VisionResult
 
 # Win32 constants
@@ -25,6 +25,7 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
+WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 HWND_TOPMOST = -1
@@ -146,9 +147,16 @@ class LayeredOverlay(tk.Toplevel):
         older Windows builds that do not support the call.
         """
         try:
-            user32.SetWindowDisplayAffinity(self._hwnd, WDA_EXCLUDEFROMCAPTURE)
+            excluded = getattr(self, "_capture_excluded", True)
+            user32.SetWindowDisplayAffinity(self._hwnd, WDA_EXCLUDEFROMCAPTURE if excluded else WDA_NONE)
         except Exception:
             pass
+
+    def set_capture_excluded(self, excluded: bool) -> None:
+        """True hides the overlay from screenshots and our own screen grab (normal
+        play). False lets a screenshot or recording show what the overlay draws."""
+        self._capture_excluded = bool(excluded)
+        self._exclude_from_capture()
 
     def set_click_through(self, enabled: bool) -> None:
         if self._click_through != enabled:
@@ -190,10 +198,18 @@ class LayeredOverlay(tk.Toplevel):
         show_balls: bool = True,
         show_table_box: bool = True,
         opportunities: Optional[list[ShotOpportunity]] = None,
+        suppress: bool = False,
     ) -> None:
-        """Draws the current frame to an RGBA image and pushes it via UpdateLayeredWindow."""
+        """Draws the current frame to an RGBA image and pushes it via UpdateLayeredWindow.
+
+        suppress=True draws nothing at all: used when the game is not showing a
+        table (menu, shop) or the cue ball is gone, so no stale prediction is shown.
+        """
         w, h = self._ov_w, self._ov_h
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        if suppress and calibration_step == 0:
+            self._push_layered(img)
+            return
         draw = ImageDraw.Draw(img, "RGBA")
         pulse = 0.5 + 0.5 * math.sin(time.perf_counter() * 6.0)
 
@@ -301,70 +317,50 @@ class LayeredOverlay(tk.Toplevel):
                 draw.ellipse([cue_p.x - r - 2, cue_p.y - r - 2, cue_p.x + r + 2, cue_p.y + r + 2],
                              outline=(0, 245, 255, 220), width=2)
 
-        # 4. Simulation Trajectories, Ghost Ball, & Stopping Positions (Color-Coded Pro Style)
+        # 4. Shot read-out: one clean path to the first contact, the object
+        # ball's path to its first cushion, and clear resting markers.
         if sim is not None:
-            pocketed_ids = {pe.ball_id for pe in sim.pocket_events if not pe.is_cue}
+            summ = summarize_shot(sim)
+            cue_col = (0, 235, 255, 245)
+            halo = (10, 14, 22, 190)
 
-            # 4a. Object ball trajectories (each ball in its own color!)
-            for bid, pts in sim.ball_paths.items():
-                if len(pts) < 2:
-                    continue
-                is_pocketed = bid in pocketed_ids
-                bc = sim.ball_colors.get(bid, (255, 200, 40))
-                # If ball is very dark (8-ball), keep dark core with crisp white/gray outline
+            if len(summ.cue_to_impact) >= 2:
+                self._draw_glow_polyline(draw, summ.cue_to_impact, halo, cue_col, glow_w=6, core_w=3)
+            if len(summ.cue_after) >= 2:
+                self._draw_glow_polyline(draw, summ.cue_after, (10, 14, 22, 110), (0, 235, 255, 140), glow_w=4, core_w=2)
+
+            if len(summ.object_path) >= 2:
+                bc = sim.ball_colors.get(summ.object_id, (255, 200, 40))
                 is_dark = (bc[0] + bc[1] + bc[2]) < 150
-                outline_col = (240, 240, 245, 190) if is_dark else (10, 14, 20, 175)
-                core_col = (bc[0], bc[1], bc[2], 245)
-                self._draw_glow_polyline(draw, pts, outline_col, core_col, glow_w=5, core_w=3)
+                outline_col = (240, 240, 245, 200) if is_dark else halo
+                self._draw_glow_polyline(draw, summ.object_path, outline_col, (bc[0], bc[1], bc[2], 250),
+                                         glow_w=7, core_w=4)
 
-                # Hollow ring at stopping position (never solid-filled so vision never sees it as a ball)
-                if not is_pocketed and bid in sim.final_positions:
-                    fx, fy = sim.final_positions[bid]
-                    dot_r = max(5.0, r * 0.85)
-                    draw.ellipse([fx - dot_r, fy - dot_r, fx + dot_r, fy + dot_r],
-                                 outline=core_col, width=2)
-                    self._draw_crosshair(draw, fx, fy, 4, core_col)
-
-            # 4b. Cue ball trajectory (skip the initial cue->ghost segment in Auto-Vision so the game's white aim line stays 100% uncovered!)
-            cue_pts = sim.cue_path
-            if not manual_mode and sim.ghost_ball_pos is not None and len(cue_pts) >= 2:
-                # Find the point closest to ghost_ball_pos and start drawing from there
-                gx, gy = sim.ghost_ball_pos
-                best_i = 0
-                best_d = 1e18
-                for i, (px, py) in enumerate(cue_pts):
-                    d = (px - gx) ** 2 + (py - gy) ** 2
-                    if d < best_d:
-                        best_d = d
-                        best_i = i
-                cue_pts = cue_pts[best_i:]
-
-            if len(cue_pts) >= 2:
-                self._draw_glow_polyline(
-                    draw, cue_pts,
-                    glow_col=(10, 14, 22, 175),
-                    core_col=(0, 235, 255, 245),
-                    glow_w=5, core_w=3
-                )
-
-            # 4c. 90-degree Stun Tangent Line
-            if sim.stun_tangent_line is not None:
-                p1, p2 = sim.stun_tangent_line
-                self._draw_dashed_line(draw, p1, p2, (200, 120, 255, 200), width=2, dash=6)
-
-            # 4d. Ghost Ball at impact (Neon Cyan ring)
             if sim.ghost_ball_pos is not None:
                 gx, gy = sim.ghost_ball_pos
                 draw.ellipse([gx - r, gy - r, gx + r, gy + r],
-                             fill=(0, 235, 255, 35), outline=(0, 235, 255, 240), width=2)
+                             fill=(0, 235, 255, 30), outline=(0, 235, 255, 230), width=2)
 
-            # 4e. Cue Ball Stopping Position (Hollow Neon Cyan ring)
+            # Resting positions: the headline. Dark halo ring under a bright ring so
+            # they read on any felt colour, plus a short label.
+            for fx, fy, bc, is_first in summ.rests:
+                col = (bc[0], bc[1], bc[2], 255)
+                rr = max(7.0, r * (1.15 if is_first else 0.95))
+                draw.ellipse([fx - rr - 2, fy - rr - 2, fx + rr + 2, fy + rr + 2], outline=(10, 14, 22, 220), width=3)
+                draw.ellipse([fx - rr, fy - rr, fx + rr, fy + rr], fill=(bc[0], bc[1], bc[2], 70), outline=col, width=3)
+                self._draw_crosshair(draw, fx, fy, 4, col)
+                if is_first:
+                    self._draw_badge(draw, int(fx), int(fy - rr - 12), "OBJECT STOPS",
+                                     bg=(10, 14, 22, 225), fg=col, font=self._font_sm)
+
             if sim.cue_final_pos is not None and not sim.cue_pocketed:
                 cx, cy = sim.cue_final_pos
-                dot_r = max(5.0, r * 0.85)
-                draw.ellipse([cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r],
-                             outline=(0, 235, 255, 240), width=2)
-                self._draw_crosshair(draw, cx, cy, 4, (0, 235, 255, 240))
+                rr = max(7.0, r * 1.15)
+                draw.ellipse([cx - rr - 2, cy - rr - 2, cx + rr + 2, cy + rr + 2], outline=(10, 14, 22, 220), width=3)
+                draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=(0, 235, 255, 60), outline=cue_col, width=3)
+                self._draw_crosshair(draw, cx, cy, 4, cue_col)
+                self._draw_badge(draw, int(cx), int(cy - rr - 12), "CUE STOPS",
+                                 bg=(10, 14, 22, 225), fg=cue_col, font=self._font_sm)
 
         if manual_mode:
             self._draw_badge(
