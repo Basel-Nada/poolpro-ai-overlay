@@ -356,7 +356,7 @@ class ScreenVision:
             hue_diff = np.abs(h_ch.astype(np.int16) - dom_hue)
             hue_diff = np.minimum(hue_diff, 180 - hue_diff)
             s_diff = np.abs(s_ch.astype(np.int16) - med_s)
-            felt_mask = (hue_diff <= 14) & (s_diff <= 60) & (v_ch > 68)
+            felt_mask = (hue_diff <= 14) & (s_diff <= 110) & (v_ch > 68)
             # Ignore our own Neon Cyan overlay pixels so they are never treated as balls
             cyan_overlay = (h_ch >= 84) & (h_ch <= 100) & (s_ch > 185) & (v_ch > 180)
             felt_mask = felt_mask | cyan_overlay
